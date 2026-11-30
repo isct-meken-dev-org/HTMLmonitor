@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import requests
@@ -34,17 +35,36 @@ SNAPSHOT_DIR = ROOT / "snapshots"
 LOG_DIR = ROOT / "logs"
 ENV_PATH = ROOT / ".env"
 
-DISCORD_LIMIT = 2000  # Discordメッセージの最大文字数
+DISCORD_LIMIT = 2000
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 html-monitor"
 )
+POST_COUNT_DIFF_RE = re.compile(r"-(\d+) posts\n\+(\d+) posts")
 
 log = logging.getLogger("html-monitor")
 
 
+@dataclass(frozen=True)
+class Target:
+    url: str
+    name: str
+    ignore_patterns: tuple[re.Pattern[str], ...]
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Target:
+        if "url" not in data:
+            raise ValueError(f"url がない監視対象があります: {data}")
+        url = str(data["url"])
+        name = str(data.get("name") or url)
+        patterns = tuple(re.compile(p) for p in (data.get("ignore_patterns") or []))
+        return cls(url=url, name=name, ignore_patterns=patterns)
+
+
 def setup_logging() -> None:
     """logs/monitor.log(5MB×3世代でローテーション)と、あればコンソールに出力する。"""
+    if log.handlers:
+        return
     LOG_DIR.mkdir(exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S")
     handlers: list[logging.Handler] = [
@@ -72,46 +92,44 @@ def load_env() -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-def load_config() -> list[dict]:
+def load_config() -> list[Target]:
     with open(CONFIG_PATH, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
-    targets = data.get("targets") or []
-    for t in targets:
-        if "url" not in t:
-            raise ValueError(f"url がない監視対象があります: {t}")
-        t.setdefault("name", t["url"])
-        t.setdefault("ignore_patterns", [])
-    return targets
+    return [Target.from_dict(t) for t in (data.get("targets") or [])]
 
 
-def fetch_html(url: str, retries: int = 3) -> str:
+def create_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    return session
+
+
+def fetch_html(session: requests.Session, url: str, retries: int = 3) -> str:
     last_err: Exception | None = None
     for i in range(retries):
         try:
-            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
+            r = session.get(url, timeout=30)
             r.raise_for_status()
             r.encoding = r.apparent_encoding or r.encoding  # 日本語サイトの文字化け対策
             return r.text
         except requests.RequestException as e:
             last_err = e
-            time.sleep(2 * (i + 1))
+            if i < retries - 1:  # 最終リトライ後はスリープ不要
+                time.sleep(2 * (i + 1))
     raise RuntimeError(f"取得失敗: {url} ({last_err})")
 
 
-def html_to_text(html: str, ignore_patterns: list[str]) -> str:
+def html_to_text(html: str, ignore_patterns: tuple[re.Pattern[str], ...]) -> str:
     """HTMLから本文テキストを抽出して正規化する。"""
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style", "noscript", "template", "svg"]):
         tag.decompose()
-    text = soup.get_text(separator="\n")
 
-    lines = []
-    for line in text.splitlines():
-        line = re.sub(r"\s+", " ", line).strip()
-        if not line:
-            continue
-        for pat in ignore_patterns:  # 日時やカウンタなど、毎回変わる部分を除外
-            line = re.sub(pat, "", line).strip()
+    lines: list[str] = []
+    for raw_line in soup.get_text(separator="\n").splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        for pat in ignore_patterns:
+            line = pat.sub("", line).strip()
         if line:
             lines.append(line)
     return "\n".join(lines) + "\n"
@@ -122,72 +140,76 @@ def snapshot_path(url: str) -> Path:
     return SNAPSHOT_DIR / f"{key}.txt"
 
 
-post_count_diff_reg = re.compile(r"-(\d*) posts\n\+(\d*) posts")
-
-
-def post_count_diff(old: str, new: str) -> int:
-    diff = list(
+def extract_new_post_count(old: str, new: str) -> int:
+    diff_lines = list(
         difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1)
     )[2:]
-    matches = post_count_diff_reg.match("\n".join(diff))
-    if matches is not None:
-        before = int(matches.group(1))
-        after = int(matches.group(2))
-        return max(0, after - before)
-    return 0
+    diff_text = "\n".join(diff_lines)
+    log.debug(diff_text)
+
+    match = POST_COUNT_DIFF_RE.search(diff_text)
+    if not match:
+        return 0
+    before, after = int(match.group(1)), int(match.group(2))
+    return max(0, after - before)
 
 
-def notify_discord(content: str) -> None:
+def notify_discord(session: requests.Session, content: str) -> None:
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
     if not webhook:
-        log.warning("[warn] DISCORD_WEBHOOK_URL 未設定のため通知をスキップ\n" + content)
+        log.warning("[warn] DISCORD_WEBHOOK_URL 未設定のため通知をスキップ\n%s", content)
         return
-    r = requests.post(webhook, json={"content": content}, timeout=30)
+
+    payload = {"content": content[:DISCORD_LIMIT]}
+    r = session.post(webhook, json=payload, timeout=30)
     if r.status_code == 429:  # レート制限
         time.sleep(float(r.json().get("retry_after", 2)))
-        r = requests.post(webhook, json={"content": content}, timeout=30)
+        r = session.post(webhook, json=payload, timeout=30)
     r.raise_for_status()
 
 
-def check_target(t: dict) -> bool:
+def check_target(session: requests.Session, target: Target) -> bool:
     """1件チェック。変化があれば True。"""
-    url, name = t["url"], t["name"]
-    text = html_to_text(fetch_html(url), t["ignore_patterns"])
-    path = snapshot_path(url)
+    text = html_to_text(fetch_html(session, target.url), target.ignore_patterns)
+    path = snapshot_path(target.url)
+
     if not path.exists():
         path.write_text(text, encoding="utf-8")
-        log.info(f"[init] {name}: 初回スナップショットを保存")
+        log.info("[init] %s: 初回スナップショットを保存", target.name)
         return False
 
     old = path.read_text(encoding="utf-8")
     if old == text:
-        log.info(f"[same] {name}")
+        log.info("[same] %s", target.name)
         return False
 
-    diff = post_count_diff(old, text)
+    diff = extract_new_post_count(old, text)
     if diff > 0:
-        notify_discord(f"{diff}件の新しいポスト\n{url}")
+        notify_discord(session, f"{diff}件の新しいポスト\n{target.url}")
+
     path.write_text(text, encoding="utf-8")
-    log.info(f"[diff] {name}: new {diff} posts")
+    log.info("[diff] %s: new %d posts", target.name, diff)
     return True
 
 
-def run_once() -> None:
+def run_once(session: requests.Session) -> None:
     SNAPSHOT_DIR.mkdir(exist_ok=True)
-    errors = []
-    for t in load_config():  # 毎回読み直すので urls.yml の変更は再起動なしで反映される
+    errors: list[str] = []
+
+    for target in load_config():  # 毎回読み直すので urls.yml の変更は再起動なしで反映される
         try:
-            check_target(t)
+            check_target(session, target)
         except Exception as e:  # 1件の失敗で全体を止めない
-            log.error(f"[error] {t['name']}: {e}")
-            errors.append(f"{t['name']}: {e}")
+            log.error("[error] %s: %s", target.name, e)
+            errors.append(f"{target.name}: {e}")
 
     if errors and os.environ.get("NOTIFY_ERRORS", "false").lower() == "true":
-        notify_discord("⚠️ **監視エラー**\n" + "\n".join(errors)[:1900])
+        header = "⚠️ **監視エラー**\n"
+        notify_discord(session, header + "\n".join(errors)[: DISCORD_LIMIT - len(header)])
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="HTMLの差分を監視してDiscordへ通知")
     parser.add_argument(
         "--loop", action="store_true", help="一定間隔でチェックし続ける"
     )
@@ -196,19 +218,20 @@ def main() -> int:
     load_env()
     setup_logging()
 
-    if not args.loop:
-        run_once()
-        return 0
+    with create_session() as session:
+        if not args.loop:
+            run_once(session)
+            return 0
 
-    interval = float(os.environ.get("INTERVAL_MINUTES", "10")) * 60
-    log.info(f"[start] {interval / 60:g}分間隔で監視を開始")
-    while True:
-        started = time.monotonic()
-        try:
-            run_once()
-        except Exception:  # urls.yml の書き間違いなどでも常駐プロセスは止めない
-            log.exception("[error] チェック中に予期しないエラー")
-        time.sleep(max(0.0, interval - (time.monotonic() - started)))
+        interval = float(os.environ.get("INTERVAL_MINUTES", "10")) * 60
+        log.info("[start] %g分間隔で監視を開始", interval / 60)
+        while True:
+            started = time.monotonic()
+            try:
+                run_once(session)
+            except Exception:  # urls.yml の書き間違いなどでも常駐プロセスは止めない
+                log.exception("[error] チェック中に予期しないエラー")
+            time.sleep(max(0.0, interval - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":

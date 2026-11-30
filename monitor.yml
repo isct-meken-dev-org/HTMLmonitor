@@ -1,0 +1,48 @@
+name: HTML Monitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # 10分ごと(UTC基準。GitHub側の混雑で数分〜十数分遅れることがあります)
+  workflow_dispatch:          # Actions画面の「Run workflow」から手動実行も可能
+
+permissions:
+  contents: read
+
+concurrency:
+  group: html-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # 前回のスナップショットを復元(snapshots/ は git 管理外なので Actions のキャッシュに保存する)
+      - name: Restore snapshots
+        uses: actions/cache/restore@v4
+        with:
+          path: snapshots
+          key: snapshots-${{ github.run_id }}
+          restore-keys: snapshots-
+
+      - name: Check pages
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NOTIFY_ERRORS: "false"   # 取得エラーもDiscordに通知したい場合は "true"
+        run: python monitor.py
+
+      - name: Save snapshots
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: snapshots
+          key: snapshots-${{ github.run_id }}

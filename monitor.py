@@ -10,6 +10,7 @@
   python monitor.py          1回だけチェックして終了
   python monitor.py --loop   INTERVAL_MINUTES(既定10)分ごとにチェックし続ける(常駐用)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -121,25 +122,19 @@ def snapshot_path(url: str) -> Path:
     return SNAPSHOT_DIR / f"{key}.txt"
 
 
-def make_diff(old: str, new: str) -> tuple[str, int, int]:
+post_count_diff_reg = re.compile(r"-(\d*) posts\n\+(\d*) posts")
+
+
+def post_count_diff(old: str, new: str) -> int:
     diff = list(
-        difflib.unified_diff(
-            old.splitlines(), new.splitlines(), lineterm="", n=1
-        )
-    )[2:]  # ---/+++ ヘッダを除く
-    added = sum(1 for l in diff if l.startswith("+"))
-    removed = sum(1 for l in diff if l.startswith("-"))
-    return "\n".join(diff), added, removed
-
-
-def build_message(name: str, url: str, diff: str, added: int, removed: int) -> str:
-    header = f" **変更を検知: {name}**\n<{url}>\n追加 {added} 行 / 削除 {removed} 行\n"
-    fence_open, fence_close = "```diff\n", "\n```"
-    room = DISCORD_LIMIT - len(header) - len(fence_open) - len(fence_close) - 30
-    body = diff.replace("```", "ˋˋˋ")
-    if len(body) > room:
-        body = body[:room].rsplit("\n", 1)[0] + "\n… (差分が長いため省略)"
-    return header + fence_open + body + fence_close
+        difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1)
+    )[2:]
+    matches = post_count_diff_reg.match("\n".join(diff))
+    if matches is not None:
+        before = int(matches.group(1))
+        after = int(matches.group(2))
+        return max(0, after - before)
+    return 0
 
 
 def notify_discord(content: str) -> None:
@@ -169,10 +164,11 @@ def check_target(t: dict) -> bool:
         log.info(f"[same] {name}")
         return False
 
-    diff, added, removed = make_diff(old, text)
-    notify_discord(build_message(name, url, diff, added, removed))
+    diff = post_count_diff(old, text)
+    if diff > 0:
+        notify_discord(f"{diff}件の新しいポスト\n{url}")
     path.write_text(text, encoding="utf-8")
-    log.info(f"[diff] {name}: +{added} -{removed}")
+    log.info(f"[diff] {name}: new {diff} posts")
     return True
 
 
@@ -192,7 +188,9 @@ def run_once() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--loop", action="store_true", help="一定間隔でチェックし続ける")
+    parser.add_argument(
+        "--loop", action="store_true", help="一定間隔でチェックし続ける"
+    )
     args = parser.parse_args()
 
     load_env()

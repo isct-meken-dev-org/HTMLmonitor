@@ -151,7 +151,7 @@ def extract_new_post_count(old: str, new: str) -> int:
     if not match:
         return 0
     before, after = int(match.group(1)), int(match.group(2))
-    return max(0, after - before)
+    return after - before
 
 
 def notify_discord(session: requests.Session, content: str) -> None:
@@ -186,6 +186,8 @@ def check_target(session: requests.Session, target: Target) -> bool:
     diff = extract_new_post_count(old, text)
     if diff > 0:
         notify_discord(session, f"{diff}件の新しいポスト\n{target.url}")
+    elif diff < 0:
+        notify_discord(session, f"誰かが{-diff}件ツイ消ししたぜ！\n{target.url}")
 
     path.write_text(text, encoding="utf-8")
     log.info("[diff] %s: new %d posts", target.name, diff)
